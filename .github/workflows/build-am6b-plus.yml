@@ -1,0 +1,148 @@
+name: Build Ugoos AM6B+ Buildroot Image
+
+on:
+  workflow_dispatch:
+    inputs:
+      linux_ref:
+        description: "S922X-J/linux branch or commit SHA"
+        type: string
+        default: "am6b-v7.2.11"
+  push:
+    tags:
+      - "v*"
+    branches:
+      - ugoos-am6b-plus
+  pull_request:
+    branches:
+      - ugoos-am6b-plus
+
+concurrency:
+  group: br-am6b-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Buildroot Ugoos AM6B+ (aarch64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    env:
+      LINUX_REF_INPUT: ${{ inputs.linux_ref || 'am6b-v7.2.11' }}
+
+    steps:
+      - name: Free runner disk space
+        shell: bash
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL || true
+          df -h
+
+      - name: Checkout S922X-J/buildroot
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install Buildroot host dependencies
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc \
+            build-essential \
+            bzip2 \
+            cpio \
+            curl \
+            file \
+            g++ \
+            git \
+            gzip \
+            libncurses-dev \
+            perl \
+            python3 \
+            rsync \
+            sed \
+            tar \
+            unzip \
+            wget \
+            xz-utils
+
+      - name: Resolve S922X-J/linux commit SHA
+        id: kref
+        shell: bash
+        run: |
+          set -euo pipefail
+          ref="${LINUX_REF_INPUT}"
+          if [[ "${ref}" =~ ^[0-9a-f]{40}$ ]]; then
+            sha="${ref}"
+          else
+            sha=$(git ls-remote https://github.com/S922X-J/linux.git "refs/heads/${ref}" "refs/tags/${ref}" | awk 'NR==1{print $1}')
+            if [ -z "${sha}" ]; then
+              sha="${ref}"
+            fi
+          fi
+          echo "Resolved S922X-J/linux ref ${ref} -> ${sha}"
+          echo "sha=${sha}" >> "${GITHUB_OUTPUT}"
+
+      - name: Restore Buildroot dl/ and ccache
+        uses: actions/cache@v4
+        with:
+          path: |
+            dl
+            ~/.buildroot-ccache
+          key: br-am6b-aarch64-${{ hashFiles('configs/ugoos_am6b_plus_defconfig', 'board/ugoos/am6b-plus/linux.fragment') }}-${{ steps.kref.outputs.sha }}
+          restore-keys: |
+            br-am6b-aarch64-${{ hashFiles('configs/ugoos_am6b_plus_defconfig', 'board/ugoos/am6b-plus/linux.fragment') }}-
+            br-am6b-aarch64-
+
+      - name: Configure and build ugoos_am6b_plus_defconfig
+        shell: bash
+        run: |
+          set -euo pipefail
+          make ugoos_am6b_plus_defconfig
+          ./utils/config --enable BR2_CCACHE
+          ./utils/config --set-str BR2_LINUX_KERNEL_CUSTOM_REPO_VERSION "${{ steps.kref.outputs.sha }}"
+          make olddefconfig
+          make
+
+      - name: Compress image and generate SHA-256 checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          test -f output/images/sdcard.img
+          OUT_NAME="buildroot-ugoos-am6b-plus-aarch64.img.xz"
+          xz -T0 -6 -c output/images/sdcard.img > "dist/${OUT_NAME}"
+          (cd dist && sha256sum "${OUT_NAME}" > SHA256SUMS)
+          ls -lh dist/
+          cat dist/SHA256SUMS
+
+      - name: Upload compressed Buildroot image artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: buildroot-ugoos-am6b-plus-aarch64
+          path: |
+            dist/*.img.xz
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish GitHub Release on v* tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.img.xz
+            dist/SHA256SUMS
+          body: |
+            ## Ugoos AM6B+ (S922X-J) Mainline Buildroot USB Image
+
+            - **Defconfig:** `ugoos_am6b_plus_defconfig` (aarch64 / glibc / systemd)
+            - **Kernel:** `S922X-J/linux` @ `${{ steps.kref.outputs.sha }}` (`${{ env.LINUX_REF_INPUT }}`)
+            - **Media stack:** Mesa Panfrost, FFmpeg 9.1 V4L2-M2M DRM_PRIME (`AM21C10`/`AM21C`), stock `mpv`, PipeWire/WirePlumber + `UGOOS-AM6B-PLUS` UCM2, `libcec` (zero DV code in userspace).
+            - **Safety:** Non-destructive MBR FAT32 (`BOOT`) + ext4 (`BR_ROOT`) image booted via stock eMMC U-Boot `/cfgload` without touching eMMC.
+
+            ### Headless SSH First-Boot Setup
+            No SSH keys are baked into this public image. After flashing `.img.xz` to USB/microSD:
+            1. Mount the FAT32 `BOOT` partition and copy your SSH public key(s) into `authorized_keys` at its root.
+            2. Boot the AM6B+; `am6b-boot-ssh-key.service` imports `/boot/authorized_keys` into `/root/.ssh/authorized_keys` before `sshd.service` starts.
